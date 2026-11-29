@@ -57,9 +57,10 @@ namespace FocusGuard
             List<Process> runningBrowsers = FindRunningBrowsers(state.browsers.windows);
 
             // ホワイトリスト運用中: アドレスバーを読めるブラウザはサイト単位で判定する
-            var sites = state.allowedSites ?? new List<string>();
+            var sites = SiteAllowlist.NormalizeList(state.allowedSites);
             IntPtr blockedWindow = IntPtr.Zero;
             string blockedHost = null;
+            bool closeWholeWindow = false;
             if (sites.Count > 0)
             {
                 var targetSet = new HashSet<string>(
@@ -67,25 +68,27 @@ namespace FocusGuard
                         .Select(n => n.Trim().ToLowerInvariant().Replace(".exe", "")));
                 var windows = BrowserUrlReader.VisibleBrowserWindows(targetSet);
                 BrowserUrlReader.Forget(windows.Select(w => w.Key));
-                var unreadable = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 foreach (var w in windows)
                 {
                     string host;
-                    int streak;
-                    var r = BrowserUrlReader.Read(w.Key, out host, out streak);
+                    double badSeconds;
+                    var r = BrowserUrlReader.Read(w.Key, out host, out badSeconds);
                     if (r == BrowserUrlReader.ReadResult.Url && !SiteAllowlist.IsAllowedHost(host, sites))
                     {
-                        if (blockedWindow == IntPtr.Zero) { blockedWindow = w.Key; blockedHost = host; }
+                        if (blockedWindow == IntPtr.Zero || closeWholeWindow)
+                        {
+                            blockedWindow = w.Key; blockedHost = host; closeWholeWindow = false;
+                        }
                     }
-                    else if (r == BrowserUrlReader.ReadResult.Unreadable && streak >= 3)
+                    else if (r == BrowserUrlReader.ReadResult.Unreadable && badSeconds >= 4 && blockedWindow == IntPtr.Zero)
                     {
-                        // URL を読めないときは安全側に倒して、そのブラウザはアプリごと止める
-                        unreadable.Add(w.Value);
+                        // URL を読めないウィンドウは安全側に倒して止める。
+                        // ただしブラウザ全体ではなく、そのウィンドウだけ（許可したサイトのウィンドウは残す）
+                        blockedWindow = w.Key; blockedHost = "URL を確認できないウィンドウ"; closeWholeWindow = true;
                     }
                 }
-                runningBrowsers = runningBrowsers
-                    .Where(p => !BrowserUrlReader.IsSupported(p.ProcessName) || unreadable.Contains(p.ProcessName.ToLowerInvariant()))
-                    .ToList();
+                // サイト単位で判定できるブラウザ（Chrome・Edge・Brave・Firefox）は、ブラウザごとは止めない
+                runningBrowsers = runningBrowsers.Where(p => !BrowserUrlReader.IsSupported(p.ProcessName)).ToList();
             }
 
             if (blockedWindow != IntPtr.Zero)
@@ -94,11 +97,12 @@ namespace FocusGuard
                 {
                     // Lv.3: そのタブだけ閉じる（許可したサイトのタブは残る）
                     CloseOverlayIfAny();
-                    BrowserUrlReader.CloseCurrentTab(blockedWindow);
+                    if (closeWholeWindow) BrowserUrlReader.CloseWindow(blockedWindow);
+                    else BrowserUrlReader.CloseCurrentTab(blockedWindow);
                     ShowHardBlockBanner(eff, blockedHost);
                     return;
                 }
-                if (!BringExistingOverlay(eff)) ShowFrictionOverlay(state, eff, blockedHost, blockedWindow);
+                if (!BringExistingOverlay(eff)) ShowFrictionOverlay(state, eff, blockedHost, blockedWindow, closeWholeWindow);
                 return;
             }
 
@@ -120,7 +124,7 @@ namespace FocusGuard
             }
             else if (eff.Level == 2 || eff.Level == 1)
             {
-                if (!BringExistingOverlay(eff)) ShowFrictionOverlay(state, eff, detectedNames, IntPtr.Zero);
+                if (!BringExistingOverlay(eff)) ShowFrictionOverlay(state, eff, detectedNames, IntPtr.Zero, false);
             }
         }
 
@@ -144,7 +148,7 @@ namespace FocusGuard
         /// Lv.1 / Lv.2 の待ち画面。tabWindow を渡したときはサイト単位のブロックで、
         /// 「やめる」はそのタブを閉じるだけ（ブラウザ全体は閉じない）。
         /// </summary>
-        private void ShowFrictionOverlay(GuardState state, EffectiveBlockState eff, string browserNames, IntPtr tabWindow)
+        private void ShowFrictionOverlay(GuardState state, EffectiveBlockState eff, string browserNames, IntPtr tabWindow, bool wholeWindow)
         {
             _isPromptOpen = true;
             _activeOverlay = new OverlayForm(
@@ -161,7 +165,8 @@ namespace FocusGuard
                 CloseOverlayIfAny();
                 if (tabWindow != IntPtr.Zero)
                 {
-                    BrowserUrlReader.CloseCurrentTab(tabWindow);
+                    if (wholeWindow) BrowserUrlReader.CloseWindow(tabWindow);
+                    else BrowserUrlReader.CloseCurrentTab(tabWindow);
                 }
                 else
                 {
